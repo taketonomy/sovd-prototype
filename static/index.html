@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOVD Prototype</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#f4f5f7, #14171c); --card: light-dark(#fff, #1e232b);
+    --text: light-dark(#1b1f26, #e8ebf0); --muted: light-dark(#5b6472, #9aa4b2); --line: light-dark(#dfe3e8, #323944);
+    --bad: light-dark(#b42318, #ff8a7d); --accent: light-dark(#1f5fbf, #7db0ff); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1080px; margin: auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 0 0 8px; }
+  p { margin: 4px 0 20px; color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; min-width: 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 0; border-top: 1px solid var(--line); }
+  .row > :first-child { color: var(--muted); }
+  .value { font-variant-numeric: tabular-nums; font-weight: 600; overflow-wrap: anywhere; text-align: right; }
+  button, select, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+  input { width: 90px; } button { cursor: pointer; }
+  button[aria-pressed=true] { border-color: var(--bad); color: var(--bad); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .fault { border-top: 1px solid var(--line); padding: 8px 0; } .active strong { color: var(--bad); }
+  small { color: var(--muted); display: block; overflow-wrap: anywhere; }
+  #status.error { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <h1>SOVD Prototype</h1>
+  <p id="status" role="status">Connecting…</p>
+  <div class="grid" id="entities"></div>
+  <div class="grid">
+    <section><h2>Faults</h2><div id="faults"></div></section>
+    <section><h2>Component logs</h2><div id="log"></div></section>
+    <section><h2>Test bench (not SOVD)</h2><div id="bench"></div></section>
+  </div>
+</main>
+<script>
+const API = "/sovd/v1";
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+async function http(url, method = "GET", body) {
+  const r = await fetch(url, { method, headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await r.text();
+  if (!r.ok) {
+    let message = text;
+    try { const e = JSON.parse(text); message = (e.error ?? e).message ?? text; } catch {}
+    throw new Error(`Request refused (${r.status}): ${message}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+let notice = "";
+async function act(fn) {
+  try { await fn(); notice = ""; } catch (e) { notice = e.message; }
+  await refresh();
+}
+function row(label, control) {
+  const r = el("div", undefined, "row");
+  r.append(el("span", label), control);
+  return r;
+}
+
+const readers = [];      // functions that refresh one displayed value
+const faultSources = [], logSources = []; // entity URLs
+async function addResource(card, base, meta) {
+  const url = `${base}/data/${meta.id}`;
+  const schema = (await http(`${url}?include-schema=true`)).schema?.properties?.data ?? {};
+  const unit = schema["x-unit"] ?? "";
+  let control;
+  if (meta.category !== "storedData") {
+    control = el("span", "", "value");
+    readers.push(async () => { control.textContent = `${(await http(url)).data} ${unit}`; });
+  } else {
+    control = el(schema.enum ? "select" : "input");
+    if (schema.enum) schema.enum.forEach(v => control.append(new Option(v)));
+    else Object.assign(control, { type: "number", min: schema.minimum, max: schema.maximum });
+    control.setAttribute("aria-label", meta.name);
+    control.onchange = () => act(async () => {
+      const data = schema.enum ? control.value : Number(control.value);
+      try { await http(url, "PUT", { data }); } finally { control.value = (await http(url)).data; }
+    });
+    readers.push(async () => {
+      const { data } = await http(url);
+      if (document.activeElement !== control) control.value = data;
+    });
+  }
+  card.append(row(unit && control.tagName === "INPUT" ? `${meta.name} (${unit})` : meta.name, control));
+}
+// The entity cards are built only from what the SOVD server reports.
+async function discover() {
+  for (const kind of ["components", "apps"]) {
+    const { items } = await http(`${API}/${kind}`);
+    for (const entity of items.sort((a, b) => a.id.localeCompare(b.id))) {
+      const base = `${API}/${kind}/${entity.id}`;
+      const card = el("section");
+      card.append(el("h2", entity.name));
+      for (const meta of (await http(`${base}/data`)).items) await addResource(card, base, meta);
+      $("entities").append(card);
+      const capabilities = await http(base);
+      if (capabilities.faults) faultSources.push(base);
+      if (capabilities.logs) logSources.push(base);
+    }
+  }
+}
+async function showFaults() {
+  const lists = await Promise.all(faultSources.map(async base =>
+    Promise.all((await http(`${base}/faults`)).items.map(f => http(`${base}/faults/${f.code}`)))));
+  $("faults").replaceChildren(...lists.flat().map(({ item, environment_data }) => {
+    const state = item.status.aggregatedStatus;
+    const box = el("div", undefined, `fault ${state}`);
+    const frame = Object.entries(environment_data).map(([k, v]) => `${k} ${v}`).join(", ");
+    box.append(el("strong", `${item.code} – ${state}`), el("div", item.fault_name), el("small", `Freeze frame: ${frame}`));
+    return box;
+  }));
+  if (!$("faults").children.length) $("faults").append(el("small", "No faults stored."));
+}
+async function showLog() {
+  const lists = await Promise.all(logSources.map(base => http(`${base}/logs/entries`)));
+  const items = lists.flatMap(l => l.items).sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  $("log").replaceChildren(...items.slice(-6).reverse().map(e => {
+    const box = el("div", e.msg, "fault");
+    box.append(el("small", new Date(e.timestamp).toLocaleTimeString()));
+    return box;
+  }));
+  if (!items.length) $("log").append(el("small", "No entries."));
+}
+const LABELS = { fan_stuck: "Cooling fan stuck", coolant_sensor_open: "Coolant sensor open circuit", alternator_failed: "Alternator failed" };
+const buttons = {};
+function buildBench() {
+  for (const [name, label] of Object.entries(LABELS)) {
+    const b = buttons[name] = el("button", "Inject");
+    b.setAttribute("aria-label", label);
+    b.onclick = () => act(() => http(`/bench/defects/${name}`, "PUT", b.getAttribute("aria-pressed") !== "true"));
+    $("bench").append(row(label, b));
+  }
+  const reset = el("button", "Reset");
+  reset.onclick = () => act(() => http("/bench/reset", "POST"));
+  $("bench").append(row("Vehicle and fault memory", reset));
+}
+async function showBench() {
+  for (const [name, on] of Object.entries(await http("/bench/defects"))) {
+    buttons[name].setAttribute("aria-pressed", on);
+    buttons[name].textContent = on ? "Repair" : "Inject";
+  }
+}
+async function refresh() {
+  let error = notice;
+  try { await Promise.all([...readers.map(f => f()), showFaults(), showLog(), showBench()]); }
+  catch (e) { error = `Connection problem: ${e.message}`; }
+  $("status").textContent = error || "Connected. Values are read live from the simulated vehicle through SOVD.";
+  $("status").classList.toggle("error", !!error);
+}
+(async () => {
+  try { buildBench(); await discover(); }
+  catch (e) { $("status").textContent = `Discovery failed: ${e.message}`; $("status").classList.add("error"); return; }
+  for (;;) { await refresh(); await new Promise(r => setTimeout(r, 1000)); }
+})();
+</script>
+</body>
+</html>
