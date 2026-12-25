@@ -159,7 +159,7 @@ fn to_fault(dtc: Dtc, record: &FaultRecord) -> Fault {
     }
 }
 
-fn matches(fault: &Fault, filter: &FaultFilter) -> bool {
+pub fn matches(fault: &Fault, filter: &FaultFilter) -> bool {
     let status_matches = filter.status.is_empty()
         || filter.status.iter().any(|(key, expected)| {
             fault

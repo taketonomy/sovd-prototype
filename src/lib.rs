@@ -1,10 +1,12 @@
 //! SOVD prototype: a simulated vehicle served by the Eclipse OpenSOVD server.
 
 mod bench;
+mod ecu;
+mod legacy;
 mod providers;
 mod sim;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{Router, response::Html, routing::get};
 use jiff::Timestamp;
@@ -14,9 +16,12 @@ use opensovd_server::Server;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
+use legacy::LegacyEcu;
 use providers::{Resource, SharedVehicle, VehicleData, VehicleFaults, describe};
 use sim::{Dtc, FanMode, round1};
 
+/// Loopback only. The adapter expects the ECU on its own discovery port.
+const DOIP_ADDRESS: ([u8; 4], u16) = ([127, 0, 0, 1], 13400);
 const TICK: Duration = Duration::from_millis(100);
 
 fn number(unit: &str) -> Value {
@@ -46,7 +51,7 @@ fn engine_resources() -> Vec<Resource> {
             name: "Vehicle Identification Number",
             category: "identData",
             schema: json!({ "type": "string" }),
-            read: |_| json!("SIMULATED00000001"),
+            read: |_| json!(ecu::VIN),
             write: None,
         },
         measurement("engine_rpm", "Engine Speed", "rpm", |v| {
@@ -125,7 +130,11 @@ impl Logs {
     }
 }
 
-async fn topology(vehicle: &SharedVehicle, logs: &Logs) -> Topology {
+async fn topology(
+    vehicle: &SharedVehicle,
+    logs: &Logs,
+    adapter_url: Option<&str>,
+) -> Result<Topology, reqwest::Error> {
     let data = |resources| VehicleData {
         vehicle: vehicle.clone(),
         resources,
@@ -163,8 +172,16 @@ async fn topology(vehicle: &SharedVehicle, logs: &Logs) -> Topology {
                 .with_area_id("powertrain")
                 .with_data_provider(data(thermal_resources())),
         );
+        if let Some(url) = adapter_url {
+            t.add_component(
+                Component::new("legacy_ecu", "Legacy ECU (UDS via adapter)")
+                    .with_area_id("powertrain")
+                    .with_data_provider(LegacyEcu::new(url)?)
+                    .with_fault_provider(LegacyEcu::new(url)?),
+            );
+        }
     }
-    topology
+    Ok(topology)
 }
 
 fn log_entry(change: sim::FaultChange) -> LogEntry {
@@ -186,12 +203,18 @@ fn log_entry(change: sim::FaultChange) -> LogEntry {
     }
 }
 
+pub struct Options {
+    /// Simulated seconds per real second.
+    pub speed: f64,
+    /// Root URL of a Classic Diagnostic Adapter. If set, the simulated legacy
+    /// ECU is started for it and shown as a component.
+    pub adapter_url: Option<String>,
+}
+
 /// Serves the prototype until the process is told to stop.
-///
-/// `speed` scales simulated time, so 1.0 is real time.
 pub async fn serve(
     listener: TcpListener,
-    speed: f64,
+    options: Options,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let vehicle = SharedVehicle::default();
     let logs = Logs::default();
@@ -203,7 +226,7 @@ pub async fn serve(
     let server = Server::builder()
         .base_uri("/sovd")?
         .listener(listener)
-        .topology(topology(&vehicle, &logs).await)
+        .topology(topology(&vehicle, &logs, options.adapter_url.as_deref()).await?)
         .service("/ui", ui)
         .service("/bench", bench::router(vehicle.clone()))
         .build()?;
@@ -213,7 +236,7 @@ pub async fn serve(
         loop {
             ticks.tick().await;
             // Fixed substeps keep the model stable at any speed.
-            let mut remaining = TICK.as_secs_f64() * speed;
+            let mut remaining = TICK.as_secs_f64() * options.speed;
             while remaining > 0.0 {
                 let dt = remaining.min(0.1);
                 let changes = vehicle.lock().step(dt);
@@ -223,8 +246,17 @@ pub async fn serve(
         }
     };
 
+    let legacy_ecu = async {
+        if options.adapter_url.is_none() {
+            return std::future::pending().await;
+        }
+        let tcp = TcpListener::bind(SocketAddr::from(DOIP_ADDRESS)).await?;
+        ecu::serve(vehicle.clone(), tcp, DOIP_ADDRESS.into()).await
+    };
+
     tokio::select! {
         result = server.serve() => Ok(result?),
+        result = legacy_ecu => Ok(result?),
         () = simulation => Ok(()),
     }
 }

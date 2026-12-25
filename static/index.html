@@ -73,13 +73,20 @@ const readers = [];      // functions that refresh one displayed value
 const faultSources = [], logSources = []; // entity URLs
 async function addResource(card, base, meta) {
   const url = `${base}/data/${meta.id}`;
-  const schema = (await http(`${url}?include-schema=true`)).schema?.properties?.data ?? {};
-  const unit = schema["x-unit"] ?? "";
-  let control;
+  let control, unit = "";
   if (meta.category !== "storedData") {
     control = el("span", "", "value");
-    readers.push(async () => { control.textContent = `${(await http(url)).data} ${unit}`; });
+    let schema; // read until known, because an entity may be unavailable at first
+    readers.push(async () => {
+      try {
+        const reply = await http(schema ? url : `${url}?include-schema=true`);
+        schema ??= reply.schema?.properties?.data ?? {};
+        control.textContent = `${reply.data} ${schema["x-unit"] ?? ""}`;
+      } catch { control.textContent = "unavailable"; }
+    });
   } else {
+    const schema = (await http(`${url}?include-schema=true`)).schema?.properties?.data ?? {};
+    unit = schema["x-unit"] ?? "";
     control = el(schema.enum ? "select" : "input");
     if (schema.enum) schema.enum.forEach(v => control.append(new Option(v)));
     else Object.assign(control, { type: "number", min: schema.minimum, max: schema.maximum });
@@ -106,21 +113,27 @@ async function discover() {
       for (const meta of (await http(`${base}/data`)).items) await addResource(card, base, meta);
       $("entities").append(card);
       const capabilities = await http(base);
-      if (capabilities.faults) faultSources.push(base);
+      if (capabilities.faults) faultSources.push({ base, name: entity.name });
       if (capabilities.logs) logSources.push(base);
     }
   }
 }
 async function showFaults() {
-  const lists = await Promise.all(faultSources.map(async base =>
-    Promise.all((await http(`${base}/faults`)).items.map(f => http(`${base}/faults/${f.code}`)))));
-  $("faults").replaceChildren(...lists.flat().map(({ item, environment_data }) => {
+  const unavailable = [];
+  const lists = await Promise.all(faultSources.map(async ({ base, name }) => {
+    try {
+      return await Promise.all((await http(`${base}/faults`)).items.map(async f =>
+        ({ ...await http(`${base}/faults/${f.code}`), source: name })));
+    } catch { unavailable.push(name); return []; }
+  }));
+  $("faults").replaceChildren(...lists.flat().map(({ item, environment_data, source }) => {
     const state = item.status.aggregatedStatus;
     const box = el("div", undefined, `fault ${state}`);
     const frame = Object.entries(environment_data).map(([k, v]) => `${k} ${v}`).join(", ");
-    box.append(el("strong", `${item.code} – ${state}`), el("div", item.fault_name), el("small", `Freeze frame: ${frame}`));
+    box.append(el("strong", `${item.code} – ${state}`), el("div", item.fault_name), el("small", `${source}. ${item.symptom ?? ""}`), el("small", `Freeze frame: ${frame}`));
     return box;
   }));
+  unavailable.forEach(name => $("faults").append(el("small", `${name}: unavailable`)));
   if (!$("faults").children.length) $("faults").append(el("small", "No faults stored."));
 }
 async function showLog() {

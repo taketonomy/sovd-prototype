@@ -1,64 +1,9 @@
 //! End-to-end tests over HTTP against the real OpenSOVD server.
 
-use std::time::{Duration, Instant};
+mod common;
 
+use common::{call, get, start, wait_for};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-
-/// Starts a server on a free port, 50 times faster than real time.
-fn start() -> String {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send(listener.local_addr().unwrap()).unwrap();
-            sovd_prototype::serve(listener, 50.0).await.unwrap();
-        });
-    });
-    format!("http://{}", rx.recv().unwrap())
-}
-
-fn call(method: &str, url: &str, body: Option<Value>) -> (u16, Value) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .into();
-    let request = ureq::http::Request::builder().method(method).uri(url);
-    let mut response = match body {
-        Some(body) => agent.run(
-            request
-                .header("content-type", "application/json")
-                .body(body.to_string())
-                .unwrap(),
-        ),
-        None => agent.run(request.body(()).unwrap()),
-    }
-    .unwrap();
-    let text = response.body_mut().read_to_string().unwrap();
-    let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
-    (response.status().as_u16(), value)
-}
-
-fn get(url: &str) -> Value {
-    let (status, body) = call("GET", url, None);
-    assert_eq!(status, 200, "{url}: {body}");
-    body
-}
-
-/// Polls until `done` accepts the response.
-fn wait_for(url: &str, done: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let body = get(url);
-        if done(&body) {
-            return body;
-        }
-        assert!(Instant::now() < deadline, "timed out on {url}: {body}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
 
 fn ids(list: &Value) -> Vec<&str> {
     list["items"]
@@ -71,7 +16,7 @@ fn ids(list: &Value) -> Vec<&str> {
 
 #[test]
 fn discovers_entities_and_live_data() {
-    let base = start();
+    let base = start(None);
     let v1 = format!("{base}/sovd/v1");
     assert!(get(&format!("{base}/sovd/version-info"))["sovd_info"].is_array());
 
@@ -96,7 +41,7 @@ fn discovers_entities_and_live_data() {
 
 #[test]
 fn writes_are_validated() {
-    let v1 = format!("{}/sovd/v1", start());
+    let v1 = format!("{}/sovd/v1", start(None));
     let limit = format!("{v1}/apps/thermal_manager/data/overheat_limit");
     assert_eq!(call("PUT", &limit, Some(json!({ "data": 120 }))).0, 204);
     assert_eq!(get(&limit)["data"], 120.0);
@@ -122,7 +67,7 @@ fn writes_are_validated() {
 
 #[test]
 fn stuck_fan_raises_fault_with_freeze_frame_and_log() {
-    let base = start();
+    let base = start(None);
     let engine = format!("{base}/sovd/v1/components/engine");
     let faults = format!("{engine}/faults");
     assert_eq!(get(&faults)["items"], json!([]));
@@ -161,7 +106,7 @@ fn stuck_fan_raises_fault_with_freeze_frame_and_log() {
 
 #[test]
 fn faults_are_logged_on_their_own_component() {
-    let base = start();
+    let base = start(None);
     let v1 = format!("{base}/sovd/v1/components");
     let defect = format!("{base}/bench/defects/alternator_failed");
     assert_eq!(call("PUT", &defect, Some(json!(true))).0, 204);
@@ -177,7 +122,7 @@ fn faults_are_logged_on_their_own_component() {
 
 #[test]
 fn serves_dashboard() {
-    let (status, body) = call("GET", &format!("{}/ui", start()), None);
+    let (status, body) = call("GET", &format!("{}/ui", start(None)), None);
     assert_eq!(status, 200);
     assert!(body.as_str().unwrap().contains("<title>"));
 }

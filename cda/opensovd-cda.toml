@@ -1,0 +1,12 @@
+# Configuration of the OpenSOVD Classic Diagnostic Adapter for this prototype.
+# Everything stays on the loopback interface.
+
+[server]
+address = "127.0.0.1"
+port = 20002
+
+[doip]
+tester_address = "127.0.0.1"
+tester_subnet = "255.0.0.0"
+# The simulated ECU announces itself, so no broadcast is sent.
+discovery = "VamOnly"

@@ -16,5 +16,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = listener.local_addr()?;
     println!("Dashboard: http://{addr}/ui");
     println!("SOVD API:  http://{addr}/sovd/v1");
-    sovd_prototype::serve(listener, speed).await
+    let options = sovd_prototype::Options {
+        speed,
+        adapter_url: env::var("CDA_URL").ok(),
+    };
+    sovd_prototype::serve(listener, options).await
 }
