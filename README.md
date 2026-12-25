@@ -65,3 +65,10 @@ and the source of the fault records.
 ```bash
 cargo test
 ```
+
+## Licence
+
+[Apache License 2.0](LICENSE). Dependencies keep their own licences.
+
+This is an independent project. It is not affiliated with or endorsed by the
+Eclipse Foundation. Eclipse is a registered trademark of the Eclipse Foundation.
