@@ -116,6 +116,8 @@ The end-to-end test with the real adapter:
 scripts/adapter.sh test
 ```
 
+GitHub Actions runs both, the formatter and the linter on every pull request and on `main`.
+
 ## Licence
 
 [Apache License 2.0](LICENSE). Dependencies keep their own licences.
